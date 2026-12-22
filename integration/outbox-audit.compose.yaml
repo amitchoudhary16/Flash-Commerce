@@ -1,0 +1,10 @@
+# Adds mounts to an existing service for a one-off disposable test container.
+services:
+  checkout:
+    volumes: !override
+      - ./integration:/app/integration:ro
+      - secret-auth:/run/test-auth:ro
+      - secret-product:/run/test-product:ro
+      - secret-checkout:/run/test-checkout:ro
+      - secret-inventory:/run/test-inventory:ro
+      - secret-topics:/run/test-kafka:ro

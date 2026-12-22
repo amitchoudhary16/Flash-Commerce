@@ -1,0 +1,26 @@
+# Only the harness supplies these fixture settings.
+x-probe-timing: &probe-timing
+  interval: 25s
+  timeout: 20s
+  start_period: 90s
+services:
+  kafka:
+    healthcheck: *probe-timing
+  kafka-2:
+    healthcheck: *probe-timing
+  kafka-3:
+    healthcheck: *probe-timing
+  checkout:
+    environment:
+      NODE_ENV: test
+      ENABLE_TEST_PAYMENTS: '1'
+      PAYMENT_SERVICE_TOKEN: ${PERF_PAYMENT_TOKEN:?}
+      PERF_FIXTURE_ID: ${PERF_FIXTURE_ID:?}
+      PRODUCT_URL: http://delay-proxy:3080
+    command: [node, --env-file=/run/private/env, backend/checkout/server.js]
+  delay-proxy:
+    image: node:26-bookworm-slim
+    user: '1000:1000'
+    command: [node, /fixture/delay-proxy.mjs]
+    volumes:
+      - ./integration/performance:/fixture:ro
