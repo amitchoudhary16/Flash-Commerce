@@ -1,0 +1,83 @@
+x-tracing: &tracing
+  environment:
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://collector:4318/v1/traces
+services:
+  auth: *tracing
+  product: *tracing
+  cart: *tracing
+  inventory: *tracing
+  checkout: *tracing
+  gateway:
+    build:
+      dockerfile: backend/gateway/Dockerfile.otel
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:8080/health/ready]
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.132.0
+    restart: unless-stopped
+    command: [--config=/etc/otelcol-contrib/config.yaml]
+    volumes:
+      - ./infra/monitoring/collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+  tempo:
+    image: grafana/tempo:2.8.2
+    restart: unless-stopped
+    command: [-config.file=/etc/tempo.yaml]
+    volumes:
+      - ./infra/monitoring/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
+    command: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=15d, --storage.tsdb.retention.size=4GB]
+    volumes:
+      - ./infra/monitoring/prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/monitoring/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+      - monitoring-data:/prometheus
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    command: [--config.file=/etc/alertmanager/alertmanager.yml, --storage.path=/alertmanager]
+    volumes:
+      - ${ALERTMANAGER_CONFIG:-./infra/monitoring/alertmanager.yaml}:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+  blackbox:
+    image: prom/blackbox-exporter:v0.27.0
+    restart: unless-stopped
+    volumes:
+      - ./infra/monitoring/blackbox.yaml:/etc/blackbox_exporter/config.yml:ro
+  backup-storage:
+    image: node:26-bookworm-slim
+    restart: unless-stopped
+    user: '999:999'
+    command: [node, /backup-storage.mjs]
+    volumes:
+      - ./infra/monitoring/backup-storage.mjs:/backup-storage.mjs:ro
+      - primary-data:/pgdata:ro
+  grafana:
+    image: grafana/grafana:12.1.1
+    restart: unless-stopped
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3005}:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana-admin
+    secrets: [grafana-admin]
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+secrets:
+  grafana-admin:
+    file: ${GRAFANA_ADMIN_PASSWORD_FILE:?Set a private Grafana admin password file}
+volumes:
+  monitoring-data: {}
+  tempo-data: {}
+  alertmanager-data: {}
+  grafana-data: {}
+networks:
+  default:
+    ipam:
+      config: !override
+        - subnet: ${COMMERCE_SUBNET:-172.30.80.0/24}
+          ip_range: ${COMMERCE_DYNAMIC_RANGE:-172.30.80.128/25}

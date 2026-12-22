@@ -1,0 +1,51 @@
+# Use a fresh Kafka cluster. See the migration notes in README before applying.
+x-quorum: &quorum
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093,2@kafka-2:9093,3@kafka-3:9093
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: 'false'
+x-brokers: &brokers
+  KAFKA_BROKERS: kafka:9092,kafka-2:9092,kafka-3:9092
+  KAFKA_MIN_ISR: 2
+services:
+  kafka:
+    environment: *quorum
+  kafka-2:
+    extends: {file: compose.yaml, service: kafka}
+    environment:
+      <<: *quorum
+      KAFKA_NODE_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: SASL_PLAINTEXT://kafka-2:9092
+    volumes: [kafka-2-data:/var/lib/kafka/data]
+    healthcheck:
+      test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-2:9092 --command-config /run/private/client.properties --list >/dev/null']
+  kafka-3:
+    extends: {file: compose.yaml, service: kafka}
+    environment:
+      <<: *quorum
+      KAFKA_NODE_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: SASL_PLAINTEXT://kafka-3:9092
+    volumes: [kafka-3-data:/var/lib/kafka/data]
+    healthcheck:
+      test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-3:9092 --command-config /run/private/client.properties --list >/dev/null']
+  topics:
+    depends_on:
+      kafka-2: {condition: service_healthy}
+      kafka-3: {condition: service_healthy}
+    environment:
+      <<: *brokers
+      KAFKA_REPLICATION_FACTOR: 3
+  product:
+    environment: *brokers
+  inventory:
+    environment: *brokers
+  checkout:
+    environment: *brokers
+  cart:
+    environment: *brokers
+volumes:
+  kafka-2-data: {}
+  kafka-3-data: {}

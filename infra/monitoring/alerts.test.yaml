@@ -1,0 +1,41 @@
+rule_files: [alerts.yaml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'probe_success{job="dependency",instance="redis:6379"}'
+        values: '1 0 0 0 0 0 1'
+      - series: 'probe_success{job="dependency",instance="kafka-2:9092"}'
+        values: '1 0 0 0 0 0 1'
+      - series: 'flash_backup_disk_used_percent{instance="backup-storage:9105"}'
+        values: '90+0x10'
+      - series: 'flash_backup_disk_warn_percent{instance="backup-storage:9105"}'
+        values: '80+0x10'
+      - series: 'flash_backup_healthy{kind="postgres",job="backup_storage"}'
+        values: '0+0x10'
+      - series: 'flash_db_pool_connections{state="waiting",instance="auth:3000",role="primary"}'
+        values: '1+0x10'
+    alert_rule_test:
+      - eval_time: 75s
+        alertname: CommerceRedisUnavailable
+        exp_alerts:
+          - exp_labels: {instance: 'redis:6379', job: dependency}
+      - eval_time: 75s
+        alertname: CommerceKafkaBrokerUnavailable
+        exp_alerts:
+          - exp_labels: {instance: 'kafka-2:9092', job: dependency}
+      - eval_time: 90s
+        alertname: CommerceRedisUnavailable
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: CommerceBackupDiskUsageHigh
+        exp_alerts:
+          - exp_labels: {instance: 'backup-storage:9105'}
+      - eval_time: 2m
+        alertname: CommerceBackupFailure
+        exp_alerts:
+          - exp_labels: {kind: postgres, job: backup_storage}
+      - eval_time: 2m
+        alertname: CommerceDatabasePoolExhaustion
+        exp_alerts:
+          - exp_labels: {state: waiting, instance: 'auth:3000', role: primary}

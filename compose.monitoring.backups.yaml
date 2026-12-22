@@ -1,0 +1,13 @@
+services:
+  backup-storage:
+    environment:
+      MONITOR_BACKUPS: '1'
+      BACKUP_WARN_PERCENT: ${BACKUP_WARN_PERCENT:-80}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-3600}
+      REDIS_BACKUP_INTERVAL_SECONDS: ${REDIS_BACKUP_INTERVAL_SECONDS:-3600}
+    volumes:
+      - type: bind
+        source: ${BACKUP_DIRECTORY:?Set BACKUP_DIRECTORY for backup monitoring}
+        target: /backups
+        read_only: true
+        bind: {create_host_path: false}

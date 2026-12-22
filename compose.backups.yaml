@@ -1,0 +1,59 @@
+# Use an encrypted, separately backed-up/off-host mounted destination owned by UID 999.
+services:
+  backup:
+    image: postgres:18-bookworm
+    user: postgres
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+    entrypoint: [/bin/sh, /backup.sh]
+    command: [loop]
+    environment:
+      BACKUP_COMMON_SH: /backup-common.sh
+      BACKUP_WARN_PERCENT: ${BACKUP_WARN_PERCENT:-80}
+      BACKUP_STOP_PERCENT: ${BACKUP_STOP_PERCENT:-95}
+      POSTGRES_BACKUP_KEEP: ${POSTGRES_BACKUP_KEEP:-0}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-3600}
+    volumes:
+      - secret-replica:/run/private:ro
+      - ./infra/backup/common.sh:/backup-common.sh:ro
+      - ./infra/postgres/backup.sh:/backup.sh:ro
+      - type: bind
+        source: ${BACKUP_DIRECTORY:?Set BACKUP_DIRECTORY to a durable off-host mount}
+        target: /backups
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, /bin/sh, /backup.sh, health]
+      interval: 60s
+      timeout: 5s
+      retries: 2
+      start_period: 5m
+  redis-backup:
+    image: redis:8.6
+    user: '999:999'
+    restart: unless-stopped
+    depends_on:
+      redis: {condition: service_healthy}
+    entrypoint: [/bin/sh, /backup.sh]
+    command: [loop]
+    environment:
+      BACKUP_COMMON_SH: /backup-common.sh
+      BACKUP_WARN_PERCENT: ${BACKUP_WARN_PERCENT:-80}
+      BACKUP_STOP_PERCENT: ${BACKUP_STOP_PERCENT:-95}
+      REDIS_BACKUP_KEEP: ${REDIS_BACKUP_KEEP:-0}
+      REDIS_BACKUP_INTERVAL_SECONDS: ${REDIS_BACKUP_INTERVAL_SECONDS:-3600}
+      REDIS_BACKUP_DIRECTORY: /offhost/redis
+    volumes:
+      - secret-redis-backup:/run/private:ro
+      - ./infra/backup/common.sh:/backup-common.sh:ro
+      - ./infra/redis/backup.sh:/backup.sh:ro
+      - type: bind
+        source: ${BACKUP_DIRECTORY:?Set BACKUP_DIRECTORY to a durable off-host mount}
+        target: /offhost
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, /bin/sh, /backup.sh, health]
+      interval: 60s
+      timeout: 5s
+      retries: 2
+      start_period: 5m

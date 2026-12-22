@@ -1,0 +1,21 @@
+# Certificates must exist before startup. Renew externally, then nginx -s reload.
+x-secure-kafka: &secure-kafka
+  environment:
+    KAFKA_REQUIRE_TLS: 'true'
+services:
+  product: *secure-kafka
+  inventory: *secure-kafka
+  checkout: *secure-kafka
+  cart: *secure-kafka
+  topics: *secure-kafka
+  auth:
+    environment:
+      REQUIRE_HTTPS: '1'
+      APP_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to your public HTTPS origin}
+  gateway:
+    ports: !override
+      - "${PUBLIC_BIND:-0.0.0.0}:80:8080"
+      - "${PUBLIC_BIND:-0.0.0.0}:443:8443"
+    volumes:
+      - ./infra/nginx/gateway-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_DIRECTORY:?Set TLS_DIRECTORY to a readable certificate directory}:/run/tls:ro

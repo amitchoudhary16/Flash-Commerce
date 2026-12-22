@@ -1,0 +1,243 @@
+name: flash-commerce-stack
+x-node: &node
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 40s
+  security_opt: [no-new-privileges:true]
+x-env: &env
+  NODE_ENV: production
+  BIND_HOST: 0.0.0.0
+  TRUSTED_PROXIES: ${GATEWAY_IP:-172.30.80.10}
+  AUTH_URL: http://auth:3000
+  PRODUCT_URL: http://product:3001
+  CART_URL: http://cart:3002
+  KAFKA_BROKERS: kafka:9092
+x-health: &health
+  interval: 8s
+  timeout: 5s
+  retries: 15
+  start_period: 30s
+services:
+  credentials:
+    image: node:26-bookworm-slim
+    network_mode: none
+    command: [node, /bootstrap.mjs]
+    volumes:
+      - ./infra/bootstrap.mjs:/bootstrap.mjs:ro
+      - secret-master:/secrets/master
+      - secret-auth:/secrets/auth
+      - secret-product:/secrets/product
+      - secret-cart:/secrets/cart
+      - secret-checkout:/secrets/checkout
+      - secret-inventory:/secrets/inventory
+      - secret-db:/secrets/db
+      - secret-migration:/secrets/migration
+      - secret-replica:/secrets/replica
+      - secret-kafka:/secrets/kafka
+      - secret-redis:/secrets/redis
+      - secret-redis-backup:/secrets/redis-backup
+      - secret-topics:/secrets/topics
+  postgres:
+    image: postgres:18-bookworm
+    restart: unless-stopped
+    depends_on: {credentials: {condition: service_completed_successfully}}
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/private/postgres
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: [postgres, -c, wal_level=replica, -c, wal_keep_size=256MB]
+    volumes:
+      - primary-data:/var/lib/postgresql
+      - secret-db:/run/private:ro
+      - ./infra/postgres/init.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+    healthcheck:
+      <<: *health
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+  replica:
+    image: postgres:18-bookworm
+    restart: unless-stopped
+    user: postgres
+    depends_on: {postgres: {condition: service_healthy}}
+    environment:
+      PGDATA: /var/lib/postgresql/standby/data
+    entrypoint: [/bin/sh, /replica.sh]
+    volumes:
+      - replica-data:/var/lib/postgresql
+      - secret-replica:/run/private:ro
+      - ./infra/postgres/replica.sh:/replica.sh:ro
+    healthcheck:
+      <<: *health
+      test: [CMD-SHELL, "psql -U postgres -Atc 'select pg_is_in_recovery()' | grep -qx t"]
+  redis:
+    image: redis:8.6
+    restart: unless-stopped
+    depends_on: {credentials: {condition: service_completed_successfully}}
+    command: [redis-server, --appendonly, 'yes', --aclfile, /run/private/users.acl]
+    volumes: [redis-data:/data, secret-redis:/run/private:ro]
+    healthcheck:
+      <<: *health
+      test: [CMD-SHELL, 'REDISCLI_AUTH=$$(cat /run/private/probe) redis-cli --user probe ping | grep -qx PONG']
+  kafka:
+    image: apache/kafka:4.1.1
+    restart: unless-stopped
+    depends_on: {credentials: {condition: service_completed_successfully}}
+    environment:
+      CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: SASL_PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL_PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:SASL_PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: SASL_PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_SUPER_USERS: User:broker
+      KAFKA_OPTS: -Djava.security.auth.login.config=/run/private/jaas.conf
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes: [kafka-data:/var/lib/kafka/data, secret-kafka:/run/private:ro]
+    healthcheck:
+      <<: *health
+      test: [CMD-SHELL, '/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --command-config /run/private/client.properties --list >/dev/null']
+  migrate:
+    build: {context: ., dockerfile: backend/auth/Dockerfile}
+    depends_on: {postgres: {condition: service_healthy}}
+    volumes: [secret-migration:/run/private:ro]
+    command: [node, --env-file=/run/private/env, infra/migrate.mjs]
+  topics:
+    build: {context: ., dockerfile: backend/auth/Dockerfile}
+    depends_on: {kafka: {condition: service_healthy}}
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_EVENT_RETENTION_MS: ${KAFKA_EVENT_RETENTION_MS:--1}
+      KAFKA_EVENT_RETENTION_BYTES: ${KAFKA_EVENT_RETENTION_BYTES:--1}
+      KAFKA_DLQ_RETENTION_MS: ${KAFKA_DLQ_RETENTION_MS:--1}
+      KAFKA_DLQ_RETENTION_BYTES: ${KAFKA_DLQ_RETENTION_BYTES:--1}
+    volumes: [secret-topics:/run/private:ro]
+    command: [node, --env-file=/run/private/env, infra/topics.mjs]
+  auth:
+    <<: *node
+    build: {context: ., dockerfile: backend/auth/Dockerfile}
+    depends_on:
+      redis: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+    command: [node, --env-file=/run/private/env, --env-file=/run/private/redis.env, backend/server.js]
+    environment:
+      <<: *env
+      SERVICE_NAME: auth
+      APP_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8080}
+      AUTH_RATE_LIMIT_KEY_FILE: /run/private/rate-limit-key
+      AUTH_SIGNING_KEY_FILE: /run/private/signing.pem
+    volumes:
+      - secret-auth:/run/private:ro
+    healthcheck:
+      <<: *health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  product:
+    <<: *node
+    build: {context: ., dockerfile: backend/product/Dockerfile}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      topics: {condition: service_completed_successfully}
+    environment:
+      <<: *env
+      SERVICE_NAME: product
+    volumes:
+      - secret-product:/run/private:ro
+      - ./infra/providers/product:/run/providers:ro
+    command: [node, --env-file=/run/private/env, --env-file-if-exists=/run/providers/credentials.env, backend/product/server.js]
+    healthcheck:
+      <<: *health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3001/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  cart:
+    <<: *node
+    build: {context: ., dockerfile: backend/cart/Dockerfile}
+    depends_on:
+      topics: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    environment:
+      <<: *env
+      SERVICE_NAME: cart
+    volumes:
+      - secret-cart:/run/private:ro
+    healthcheck:
+      <<: *health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3002/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  checkout:
+    <<: *node
+    build: {context: ., dockerfile: backend/checkout/Dockerfile}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      topics: {condition: service_completed_successfully}
+    environment:
+      <<: *env
+      SERVICE_NAME: checkout
+    volumes:
+      - secret-checkout:/run/private:ro
+      - ./infra/providers/checkout:/run/providers:ro
+    command: [node, --env-file=/run/private/env, --env-file-if-exists=/run/providers/credentials.env, backend/checkout/server.js]
+    healthcheck:
+      <<: *health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3003/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  inventory:
+    <<: *node
+    build: {context: ., dockerfile: backend/inventory/Dockerfile}
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      topics: {condition: service_completed_successfully}
+    environment:
+      <<: *env
+      SERVICE_NAME: inventory
+    volumes:
+      - secret-inventory:/run/private:ro
+    healthcheck:
+      <<: *health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3004/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  storefront:
+    build: {context: ., dockerfile: storefront/Dockerfile}
+    restart: unless-stopped
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -qO, /dev/null, http://127.0.0.1:8080/health/ready]
+  gateway:
+    networks:
+      default:
+        ipv4_address: ${GATEWAY_IP:-172.30.80.10}
+    build: {context: ., dockerfile: backend/gateway/Dockerfile}
+    restart: unless-stopped
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8080}:8080"]
+    depends_on:
+      storefront: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -qO, /dev/null, http://127.0.0.1:8080/health/ready]
+volumes:
+  primary-data: {}
+  replica-data: {}
+  redis-data: {}
+  kafka-data: {}
+  secret-master: {}
+  secret-auth: {}
+  secret-product: {}
+  secret-cart: {}
+  secret-checkout: {}
+  secret-inventory: {}
+  secret-db: {}
+  secret-migration: {}
+  secret-replica: {}
+  secret-kafka: {}
+  secret-redis: {}
+  secret-redis-backup: {}
+  secret-topics: {}
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${COMMERCE_SUBNET:-172.30.80.0/24}

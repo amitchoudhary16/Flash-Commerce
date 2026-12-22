@@ -1,0 +1,4 @@
+services:
+  prometheus:
+    volumes:
+      - ./infra/monitoring/kafka-dependencies.json:/etc/prometheus/extra/kafka-dependencies.json:ro

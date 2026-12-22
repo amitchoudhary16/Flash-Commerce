@@ -1,0 +1,306 @@
+{
+  "uid": "flash-commerce",
+  "title": "Flash Commerce",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP requests per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(flash_http_requests_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "HTTP mean latency in seconds",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance)(rate(flash_http_request_duration_seconds_total[5m])) / sum by(instance)(rate(flash_http_requests_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP errors per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance,status_class)(rate(flash_http_requests_total{status_class=~\"4xx|5xx\"}[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Auth failures and throttling",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(operation,status)(increase(flash_auth_requests_total{status=~\"401|409|429|503\"}[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Database pools",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flash_db_pool_connections or flash_db_pool_limit"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Redis operations",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance,operation,result)(rate(flash_redis_operations_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Dependency availability",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "probe_success"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Kafka lag",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flash_kafka_lag_records"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Outbox pending and oldest age",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flash_outbox_pending or flash_outbox_oldest_due_seconds"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Dead letters",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance)(increase(flash_kafka_operations_total{action=\"dead_lettered\"}[15m]))"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Inventory reservation events",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(event)(increase(flash_inventory_events_total[15m]))"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Checkout HTTP failures",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(status_class)(increase(flash_checkout_failures_total[15m]))"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Checkout and payment state events",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(event)(increase(flash_checkout_events_total[15m])) or sum by(state)(increase(flash_payment_transitions_total[15m]))"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Backup health and disk use",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "flash-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flash_backup_healthy or flash_backup_disk_used_percent or flash_storage_disk_used_percent"
+        }
+      ]
+    }
+  ],
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  }
+}

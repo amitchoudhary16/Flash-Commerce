@@ -1,0 +1,85 @@
+datasource db {
+  provider = "postgresql"
+  schemas  = ["checkout"]
+}
+
+model Order {
+  id             String      @id @default(uuid()) @db.Uuid
+  userId         String      @db.Uuid
+  cartVersion    String
+  requestDigest  String
+  idempotencyKey String
+  state          String
+  total          Decimal     @db.Decimal(14, 2)
+  createdAt      DateTime    @default(now()) @db.Timestamptz
+  updatedAt      DateTime    @updatedAt @db.Timestamptz
+  items          OrderItem[]
+  payments       Payment[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt, id])
+  @@map("orders")
+  @@schema("checkout")
+}
+
+model OrderItem {
+  orderId   String  @db.Uuid
+  order     Order   @relation(fields: [orderId], references: [id])
+  productId String  @db.Uuid
+  title     String
+  quantity  Int
+  unitPrice Decimal @db.Decimal(12, 2)
+
+  @@id([orderId, productId])
+  @@map("order_items")
+  @@schema("checkout")
+}
+
+model Payment {
+  id                String  @id @default(uuid()) @db.Uuid
+  orderId           String  @db.Uuid
+  order             Order   @relation(fields: [orderId], references: [id])
+  mode              String
+  providerOrderId   String?
+  providerPaymentId String?
+  amount            Decimal @db.Decimal(14, 2)
+  currency          String  @default("INR")
+  status            String
+  reconcileAt       DateTime @default(now()) @db.Timestamptz
+  reconcileAttempts Int @default(0)
+  reconcileLease    String? @db.Uuid
+  refundId          String?
+
+  @@unique([mode, providerOrderId])
+  @@unique([mode, providerPaymentId])
+  @@map("payments")
+  @@schema("checkout")
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  aggregateId String    @db.Uuid
+  sequence    Int
+  type        String
+  payload     Json
+  nextAttempt DateTime  @default(now()) @db.Timestamptz
+  publishedAt DateTime? @db.Timestamptz
+  leaseToken  String?   @db.Uuid
+  leaseExpiresAt DateTime? @db.Timestamptz
+  relayFailures Int     @default(0)
+
+  @@unique([aggregateId, sequence])
+  @@index([publishedAt, nextAttempt])
+  @@map("outbox_events")
+  @@schema("checkout")
+}
+
+model ProcessedEvent {
+  source     String
+  eventId    String
+  receivedAt DateTime @default(now()) @db.Timestamptz
+
+  @@id([source, eventId])
+  @@map("processed_events")
+  @@schema("checkout")
+}

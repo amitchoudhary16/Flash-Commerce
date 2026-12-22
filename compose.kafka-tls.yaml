@@ -1,0 +1,80 @@
+# Apply after compose.kafka-ha.yaml. Use a private PKI and externally provisioned leaf keys.
+x-client-tls: &client-tls
+  KAFKA_TLS: 'true'
+  KAFKA_CA_FILE: /run/kafka-ca/ca.pem
+x-ca-volume: &ca-volume
+  type: bind
+  source: ${KAFKA_CA_FILE:?Set KAFKA_CA_FILE to the Kafka CA bundle}
+  target: /run/kafka-ca/ca.pem
+  read_only: true
+  bind: {create_host_path: false}
+x-broker-tls: &broker-tls
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:SASL_SSL,SASL_SSL:SASL_SSL
+  KAFKA_INTER_BROKER_LISTENER_NAME: SASL_SSL
+  KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+  KAFKA_SSL_KEYSTORE_FILENAME: server.p12
+  KAFKA_SSL_KEYSTORE_CREDENTIALS: password
+  KAFKA_SSL_KEY_CREDENTIALS: password
+  KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+  KAFKA_SSL_TRUSTSTORE_LOCATION: /run/kafka-ca/ca.pem
+  KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: HTTPS
+  KAFKA_SSL_ENABLED_PROTOCOLS: TLSv1.2,TLSv1.3
+x-probe-timing: &probe-timing
+  interval: 25s
+  timeout: 20s
+  start_period: 90s
+services:
+  kafka:
+    hostname: kafka
+    environment:
+      <<: *broker-tls
+      KAFKA_LISTENERS: SASL_SSL://:9092,CONTROLLER://kafka:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL_SSL://kafka:9092
+    volumes:
+      - *ca-volume
+      - ./infra/kafka/tls-probe.sh:/run/kafka-tls-probe.sh:ro
+      - ${KAFKA_TLS_DIRECTORY:?Set KAFKA_TLS_DIRECTORY}/kafka:/etc/kafka/secrets:ro
+    healthcheck:
+      <<: *probe-timing
+      test: [CMD, /bin/sh, /run/kafka-tls-probe.sh, kafka]
+  kafka-2:
+    hostname: kafka-2
+    environment:
+      <<: *broker-tls
+      KAFKA_LISTENERS: SASL_SSL://:9092,CONTROLLER://kafka-2:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL_SSL://kafka-2:9092
+    volumes:
+      - *ca-volume
+      - ./infra/kafka/tls-probe.sh:/run/kafka-tls-probe.sh:ro
+      - ${KAFKA_TLS_DIRECTORY:?Set KAFKA_TLS_DIRECTORY}/kafka-2:/etc/kafka/secrets:ro
+    healthcheck:
+      <<: *probe-timing
+      test: [CMD, /bin/sh, /run/kafka-tls-probe.sh, kafka-2]
+  kafka-3:
+    hostname: kafka-3
+    environment:
+      <<: *broker-tls
+      KAFKA_LISTENERS: SASL_SSL://:9092,CONTROLLER://kafka-3:9093
+      KAFKA_ADVERTISED_LISTENERS: SASL_SSL://kafka-3:9092
+    volumes:
+      - *ca-volume
+      - ./infra/kafka/tls-probe.sh:/run/kafka-tls-probe.sh:ro
+      - ${KAFKA_TLS_DIRECTORY:?Set KAFKA_TLS_DIRECTORY}/kafka-3:/etc/kafka/secrets:ro
+    healthcheck:
+      <<: *probe-timing
+      test: [CMD, /bin/sh, /run/kafka-tls-probe.sh, kafka-3]
+  topics:
+    environment: *client-tls
+    volumes: [*ca-volume]
+  product:
+    environment: *client-tls
+    volumes: [*ca-volume]
+  inventory:
+    environment: *client-tls
+    volumes: [*ca-volume]
+  checkout:
+    environment: *client-tls
+    volumes: [*ca-volume]
+  cart:
+    environment: *client-tls
+    volumes: [*ca-volume]

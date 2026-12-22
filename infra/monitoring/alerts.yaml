@@ -1,0 +1,52 @@
+groups:
+  - name: commerce
+    rules:
+      - alert: CommerceServiceUnavailable
+        expr: up{job="services"} == 0 or flash_service_ready == 0
+        for: 2m
+      - alert: CommerceKafkaDeliveryFailure
+        expr: sum by (instance) (increase(flash_kafka_operations_total{action="delivery_failed"}[5m])) >= 4
+      - alert: CommerceKafkaDeadLetter
+        expr: sum by (instance) (increase(flash_kafka_operations_total{action="dead_lettered"}[10m])) > 0
+      - alert: CommerceHTTPServerErrors
+        expr: sum by (instance) (increase(flash_http_requests_total{status_class="5xx"}[5m])) >= 5
+      - alert: CommercePaymentReconciliationFailure
+        expr: increase(flash_payment_reconciliation_alerts_total[10m]) > 0
+      - alert: CommerceKafkaConsumerLag
+        expr: (flash_kafka_lag_records > 100) and on (instance) (time() - flash_kafka_lag_sample_timestamp_seconds < 90)
+        for: 5m
+      - alert: CommerceKafkaLagGrowing
+        expr: (delta(flash_kafka_lag_records[5m]) > 100) and on (instance) (time() - flash_kafka_lag_sample_timestamp_seconds < 90)
+        for: 2m
+      - alert: CommerceKafkaOffsetOutsideRetention
+        expr: (flash_kafka_truncated_offsets > 0) and on (instance) (time() - flash_kafka_lag_sample_timestamp_seconds < 90)
+      - alert: CommerceKafkaLagSampleStale
+        expr: time() - flash_kafka_lag_sample_timestamp_seconds > 90
+        for: 2m
+      - alert: CommerceOutboxStalled
+        expr: (flash_outbox_oldest_due_seconds > 60) and on (instance) (time() - flash_outbox_sample_timestamp_seconds < 90)
+        for: 2m
+      - alert: CommerceOutboxSampleStale
+        expr: time() - flash_outbox_sample_timestamp_seconds > 90
+        for: 2m
+      - alert: CommerceHighHTTPLatency
+        expr: (sum by (instance) (rate(flash_http_request_duration_seconds_total[5m])) / sum by (instance) (rate(flash_http_requests_total[5m]))) > 0.75
+        for: 5m
+      - alert: CommerceDatabasePoolExhaustion
+        expr: flash_db_pool_connections{state="waiting"} > 0
+        for: 2m
+      - alert: CommerceRedisUnavailable
+        expr: probe_success{job="dependency",instance="redis:6379"} == 0
+        for: 1m
+      - alert: CommerceKafkaBrokerUnavailable
+        expr: probe_success{job="dependency",instance=~"kafka(-[23])?:9092"} == 0
+        for: 1m
+      - alert: CommerceDatabaseDiskUsageHigh
+        expr: flash_storage_disk_used_percent >= 80
+        for: 2m
+      - alert: CommerceBackupDiskUsageHigh
+        expr: flash_backup_disk_used_percent >= flash_backup_disk_warn_percent
+        for: 2m
+      - alert: CommerceBackupFailure
+        expr: flash_backup_healthy == 0 or up{job="backup_storage"} == 0
+        for: 2m

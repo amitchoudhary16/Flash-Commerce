@@ -1,0 +1,29 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files: [/etc/prometheus/alerts.yaml]
+scrape_configs:
+  - job_name: services
+    static_configs:
+      - targets: [auth:3000, product:3001, cart:3002, checkout:3003, inventory:3004]
+  - job_name: dependency
+    metrics_path: /probe
+    params: {module: [tcp_connect]}
+    static_configs:
+      - targets: [redis:6379, kafka:9092]
+    file_sd_configs:
+      - files: [/etc/prometheus/extra/*-dependencies.json]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+  - job_name: backup_storage
+    static_configs:
+      - targets: [backup-storage:9105]
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]

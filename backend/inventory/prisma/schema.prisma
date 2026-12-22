@@ -1,0 +1,58 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Stock {
+  productId String            @id @db.Uuid
+  onHand    Int
+  lines     ReservationLine[]
+}
+
+model Reservation {
+  id        String            @id @db.Uuid
+  expiresAt DateTime          @db.Timestamptz(3)
+  state     String            @default("HELD")
+  lines     ReservationLine[]
+}
+
+model ReservationLine {
+  reservationId String      @db.Uuid
+  productId     String      @db.Uuid
+  quantity      Int
+  reservation   Reservation @relation(fields: [reservationId], references: [id])
+  stock         Stock       @relation(fields: [productId], references: [productId])
+
+  @@id([reservationId, productId])
+  @@index([productId])
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  aggregateId String    @db.Uuid
+  sequence    Int
+  type        String
+  payload     Json
+  nextAttempt DateTime  @default(now()) @db.Timestamptz
+  publishedAt DateTime? @db.Timestamptz
+  leaseToken  String?   @db.Uuid
+  leaseExpiresAt DateTime? @db.Timestamptz
+  relayFailures Int     @default(0)
+
+  @@unique([aggregateId, sequence])
+  @@index([publishedAt, nextAttempt])
+  @@map("outbox_events")
+}
+
+model ProcessedEvent {
+  source     String
+  eventId    String
+  receivedAt DateTime @default(now()) @db.Timestamptz
+
+  @@id([source, eventId])
+  @@map("processed_events")
+}
