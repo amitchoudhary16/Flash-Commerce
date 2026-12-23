@@ -73,6 +73,8 @@ A fresh catalogue starts empty. Register an account, then follow the [local admi
 | Razorpay and Cloudinary | [Checkout provider example](infra/providers/checkout/credentials.env.example) and [Product provider example](infra/providers/product/credentials.env.example) |
 | Health, traces, dashboards and alerts | [Monitoring runbook](OPERATIONS.md#centralized-observability) |
 
+For an ARM64 single-host portfolio demo without a domain, follow the [free VPS deployment guide](FREE_VPS_DEPLOYMENT.md).
+
 ## Security and operations
 
 - Signed access tokens, rotating refresh sessions, server-side authorization, origin and CSRF checks, and Redis-backed Auth limits. Login and registration fail closed when the shared rate limit store is unavailable.
