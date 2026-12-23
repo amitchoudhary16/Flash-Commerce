@@ -1,0 +1,74 @@
+# Single-host demo overlay. Keep the network addresses in sync with gateway-tunnel.conf.
+x-demo-logging: &demo-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  auth:
+    environment:
+      APP_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to the HTTPS Quick Tunnel URL}
+      REQUIRE_HTTPS: '1'
+    mem_limit: 512m
+    logging: *demo-logging
+  product:
+    mem_limit: 512m
+    logging: *demo-logging
+  cart:
+    mem_limit: 384m
+    logging: *demo-logging
+  checkout:
+    mem_limit: 768m
+    logging: *demo-logging
+  inventory:
+    mem_limit: 512m
+    logging: *demo-logging
+  postgres:
+    mem_limit: 1536m
+    logging: *demo-logging
+  replica:
+    mem_limit: 1024m
+    logging: *demo-logging
+  redis:
+    mem_limit: 768m
+    logging: *demo-logging
+  kafka:
+    mem_limit: 2048m
+    environment:
+      KAFKA_HEAP_OPTS: '-Xms512m -Xmx768m'
+    logging: *demo-logging
+  storefront:
+    mem_limit: 128m
+    logging: *demo-logging
+  gateway:
+    ports: !reset []
+    networks:
+      default:
+        ipv4_address: ${GATEWAY_IP:-172.30.80.10}
+      tunnel:
+        ipv4_address: 172.30.81.3
+    volumes:
+      - ./infra/nginx/gateway-tunnel.conf:/etc/nginx/conf.d/default.conf:ro
+    mem_limit: 128m
+    logging: *demo-logging
+  cloudflared:
+    image: cloudflare/cloudflared@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    profiles: [public-tunnel]
+    command: [tunnel, --no-autoupdate, --url, 'http://gateway:8080']
+    depends_on:
+      gateway: {condition: service_healthy}
+    networks:
+      tunnel:
+        ipv4_address: 172.30.81.2
+    # A Quick Tunnel restart changes its URL. Reconcile Auth's origin manually.
+    restart: 'no'
+    mem_limit: 192m
+    security_opt: [no-new-privileges:true]
+    logging: *demo-logging
+
+networks:
+  tunnel:
+    ipam:
+      config:
+        - subnet: 172.30.81.0/28

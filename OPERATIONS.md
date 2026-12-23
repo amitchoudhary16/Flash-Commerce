@@ -2,19 +2,25 @@
 
 Run the commands in this guide from the repository root. See the [project overview](README.md) and [architecture](ARCHITECTURE.md) for service boundaries and event contracts.
 
-Flash Commerce is a React storefront and five independently running Express services. The Compose deployment uses Nginx as the only published entry point. PostgreSQL stores accounts, products, inventory and orders. Redis stores shopping carts and caches catalogue responses. Kafka coordinates stock reservations, payments and cart clearance.
+## Requirements
+
+Install Docker Engine, Buildx, and Docker Compose 2.24.4 or later for the [`!override` merge tag](https://docs.docker.com/reference/compose-file/merge/#replace-value). Native prerequisites are listed under [native development](#native-development).
 
 ## Start with Docker Compose
 
-Install Docker Engine, Buildx, and Docker Compose 2.24.4 or later. The monitoring, HTTPS, and outbox audit overlays use the [`!override` merge tag](https://docs.docker.com/reference/compose-file/merge/#replace-value). From the repository root:
+From the repository root, build and start the default project. This can recreate containers and run pending migrations against the selected project's data. For an existing installation, follow the [migration procedure](#database-migration-ownership) first.
 
 ```sh
 docker compose up --build
 ```
 
+## First startup
+
 Open [the storefront](http://localhost:8080). Use that hostname for login and checkout because Auth checks the browser origin. Initial startup downloads images, generates private credentials, creates databases, deploys migrations, initializes Kafka topics and copies the primary to the standby. Use `docker compose ps -a` to check progress. The credentials, migration and topic initialization jobs should exit with status 0. A running gateway can serve the storefront while individual APIs start.
 
 The default project uses named volumes. `docker compose down` stops the deployment and retains those volumes. Compose does not import the native development databases. The storefront starts with an empty catalogue on a new installation.
+
+## Admin account setup
 
 Register an account in the storefront. To make a specific account an administrator, open `docker compose exec postgres psql -U postgres -d flash_auth`, then run:
 
@@ -27,57 +33,7 @@ Reload your account and open **Manage**. Create a category and product, then set
 
 ## Deployment topology
 
-```mermaid
-flowchart LR
-  Browser --> Nginx
-  Nginx --> UI[Static React storefront]
-  Nginx --> Auth
-  Nginx --> Product
-  Nginx --> Cart
-  Nginx --> Inventory
-  Nginx --> Checkout
-  Auth --> A[(flash_auth)]
-  Product --> P[(flash_product)]
-  Inventory --> I[(flash_inventory)]
-  Checkout --> C[(flash_checkout)]
-  P -. physical WAL replication .-> Standby[(PostgreSQL standby)]
-  Product -->|catalogue reads| Standby
-  Product --> Redis
-  Cart --> Redis
-  Product --> Kafka
-  Checkout <--> Kafka
-  Inventory <--> Kafka
-  Cart <--> Kafka
-  Checkout --> Razorpay
-  Product --> Cloudinary
-```
-
-The four databases share one primary instance with separate `fc_auth`, `fc_product`, `fc_inventory` and `fc_checkout` runtime roles. Database CONNECT privileges separate the domains. Each PostgreSQL service has its own Prisma schema and migration history. The root migration history is retained for legacy upgrades. Only the one-shot migrator receives the database-owner credential.
-
-The physical standby streams the primary cluster. Product uses it for catalogue list and detail cache misses when its catalogue version matches the primary inside a repeatable-read snapshot. It falls back to primary on lag or replica failure. Price quotes, inventory mutations, order state transitions and authentication use authoritative stores.
-
-```mermaid
-sequenceDiagram
-  participant B as Browser via Nginx
-  participant C as Checkout
-  participant I as Inventory
-  participant R as Razorpay
-  participant T as Cart
-  B->>C: Place order using reviewed cart version
-  C->>T: Read authenticated cart
-  C->>C: Fetch trusted Product quote and persist order + outbox
-  C-->>I: RESERVATION_REQUESTED via Kafka
-  I-->>C: STOCK_RESERVED
-  C->>R: Create payment order for persisted INR total
-  R-->>C: Signed payment notification
-  C-->>I: PAYMENT_SUCCESS
-  I-->>C: STOCK_COMMITTED
-  C-->>T: ORDER_PAID
-  T-->>C: CART_PROCESSED
-  C-->>B: Completed order and receipt
-```
-
-Failure and cancellation release an active hold. Expired reservations free capacity according to the stored database deadline. A late capture that cannot commit stock enters payment review. Relays acknowledge database outbox rows after Kafka acknowledgement. Consumer receipts and state transitions guard against redelivery. [Event contracts and recovery](MIGRATION_STATUS.md)
+The default project publishes Nginx on loopback. The five APIs, PostgreSQL, Redis and Kafka are on the internal Compose network. See the [system diagram](ARCHITECTURE.md#boundaries-and-request-routing) and [checkout sequence](ARCHITECTURE.md#checkout-saga).
 
 ## HTTP interfaces
 
@@ -114,13 +70,17 @@ Generated secrets persist in private, service-specific volumes mounted read-only
 
 This Compose topology targets a trusted single host. Only Nginx publishes a loopback port. Use a TLS ingress and set an HTTPS `PUBLIC_ORIGIN` for external use. The local Kafka broker uses SASL/PLAIN on the private Docker network. Staging and production use the TLS overlay below. The single Kafka broker and single Redis instance have no failover. The asynchronous standby is for reads and does not implement automatic promotion. Disaster recovery still requires independent backups and restore tests.
 
-## Verification commands
+## Health checks and logs
 
 ```sh
 docker compose config -q
 docker compose ps -a
-docker compose logs gateway checkout inventory
+curl -fsS http://localhost:8080/health/live
+curl -fsS http://localhost:8080/health/ready
+docker compose logs --tail=100 gateway checkout inventory
 ```
+
+These commands inspect the default local deployment without changing it. For a different gateway port or scheme, use its configured origin.
 
 On a disposable Compose project, `node integration/infra/compose-smoke.mjs` creates a unique test account and catalogue entry, grants admin to that account, places and cancels an order, restarts Checkout, checks its persisted receipt and queries the physical standby. It leaves its test data in that project. The script uses your selected Docker context, Compose project and `PUBLIC_ORIGIN`.
 
@@ -137,7 +97,7 @@ npm run inventory:setup
 npm run kafka:start
 ```
 
-With the broker running, use a second terminal to run `npm run kafka:topics` and `npm run dev`. See [migration status](MIGRATION_STATUS.md) for upgrades, event contracts and recovery.
+With the broker running, use a second terminal to run `npm run kafka:topics` and `npm run dev`. For existing native data, follow the [database migration procedure](#database-migration-ownership).
 
 Open [the storefront](http://127.0.0.1:5173). Database setup creates a private local PostgreSQL instance, service credentials and a signing key. Run setup once. On later runs, use `npm run db:start` if PostgreSQL is stopped, then `npm run dev` to start Redis, the storefront and all five APIs. For existing installations missing `.env.checkout`, run `node scripts/init-checkout-env.js` once.
 
@@ -145,7 +105,9 @@ Run `npm run db:seed` to add four sample products to an empty local catalogue. U
 
 The storefront sends first-party API calls through the gateway on port 8080. Vite proxies `/api/` there in development. When serving the production build, route `/api/` and `/webhooks/razorpay` to the same gateway. Service-to-service calls and Kafka remain internal.
 
-Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` in Product's environment (locally, `.env.product`). The protected image endpoint accepts JPEG, PNG and WebP files up to 5 MB and performs a signed Cloudinary upload. Razorpay credentials belong to Checkout. [Payment configuration](MIGRATION_STATUS.md)
+### Cloudinary configuration
+
+Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` in `.env.product` for native development or `infra/providers/product/credentials.env` for Compose. Restart Product after changing its credentials. The protected endpoint accepts JPEG, PNG and WebP files up to 5 MB. Verify by uploading an image from an admin session against a test account. See the [provider template](infra/providers/product/credentials.env.example).
 
 Product caches listings and detail responses in Redis for two minutes. Product and category writes change a PostgreSQL cache version in the same transaction. Old keys become unreachable on commit, including after a Redis outage. Product reads fall back to PostgreSQL when Redis is unavailable. Set `CATALOGUE_REDIS_SOCKET` to override the local Redis socket.
 
@@ -165,32 +127,27 @@ Auth, Product, Checkout and Inventory each use the Prisma configuration and migr
 
 Back up existing PostgreSQL data before upgrading and stop the application writers for the duration of the migration.
 
-- **Compose:** Run the repository's migration job against the existing volumes before starting the rebuilt services. It finishes any pending legacy migrations, adopts the owned tables into each service's new ledger and archives the original ledger. Cleanup refuses redundant schemas containing records other than the generated Product cache version. If that check fails, investigate and export the unexpected records before proceeding.
+- **Compose:** Run the repository's migration job against the existing volumes before starting the rebuilt services. It finishes any pending legacy migrations, adopts the owned tables into each service's new ledger and archives the original ledger as `public.flash_legacy_migrations`. Cleanup is transactional and runtime roles cannot modify the ledger. Cleanup refuses redundant schemas containing records other than the generated Product cache version. If that check fails, investigate and export the unexpected records before proceeding.
 - **Native:** Start the local database and run `npm run db:migrate`. On a legacy installation the script copies each owned schema with its data and grants, keeps the original shared database for rollback, and changes the native connection URLs once migrations succeed. It also prepares separate Auth, Product and Checkout integration databases. Keep the native application stopped throughout the copy to prevent writes from being missed. Follow the separate Inventory setup instructions for Inventory development and test databases.
+
+From the repository root, with the selected Compose project and existing database dependency services available, run `docker compose run --rm --no-deps migrate` after backing up and stopping writers. This job applies migrations to the selected project's databases. Inspect its exit status before starting rebuilt services. Follow the [publisher upgrade sequence](#kafka-for-staging-and-production) when upgrading existing outboxes. For a disposable legacy migration drill, run `VERIFY_LEGACY_MIGRATION=1 npm run test:recovery`.
 
 ## Tests
 
-The browser suite uses Google Chrome. On the first run, prepare the isolated integration databases:
+Follow [native development](#native-development) to provision the isolated PostgreSQL databases and start Kafka. Use Google Chrome for the storefront suite. The tests start disposable Redis instances where needed.
 
-```sh
-npm run db:migrate
-```
+| Command | Coverage |
+| --- | --- |
+| `npm test` | Foundation and unit tests |
+| `npm run test:all` | Auth, Product, Cart, Checkout, database permissions, and storefront |
+| `npm run test:inventory` | Reservation, expiry, and stock behavior |
+| `npm run test:events` | Real Kafka producer, consumer, and outbox recovery workflows |
+| `npm run test:services` | Independent service startup and draining |
+| `npm run test:proxy` and `npm run test:https` | Trusted forwarding, certificate validation, redirect, HSTS, and Nginx reload |
+| `npm run test:recovery` | Disposable PostgreSQL primary, standby, and physical restore |
+| `npm run build` | Production storefront build |
 
-Run `npm run test:all` for the commerce regression suite, `npm run test:inventory` for Inventory and `npm run test:events` for the real-broker workflow. Run `npm run build` to build the storefront for production.
-
-
-Additional host verification, after native setup:
-
-```sh
-TEST_NGINX=1 npm run test:all
-npm run test:inventory
-npm run test:events
-npm run test:services
-bash integration/infra/postgres.sh
-npm run build
-```
-
-`TEST_NGINX=1` requires the Nginx executable and runs Chrome through the Compose gateway routing rules using ephemeral local service upstreams. The PostgreSQL test provisions disposable primary and standby clusters, deploys the actual migrations and checks cross-database denial, standby write rejection and fallback during paused replay. Browser and Kafka tests use test doubles only at the external payment and image-provider boundaries.
+Set `TEST_NGINX=1` when running `npm run test:all` to exercise the Nginx gateway rules in Chrome. This requires a local Nginx executable. Use `npm run test:checkout` to run Checkout alone. Browser and Kafka integration suites use provider doubles for Razorpay and Cloudinary when exercising those boundaries.
 
 ## Verified deployment
 
@@ -280,6 +237,14 @@ For a single service recovery, first restore the entire snapshot into the isolat
 
 `npm run test:recovery` creates its own disposable primary, standby and restored cluster. It checks all four databases, representative persisted records, credentials, migration histories, isolation, manifest corruption rejection and overwrite rejection. It requires PostgreSQL 18 binaries and free local ports 15546–15548.
 
+### Razorpay Test Mode
+
+Use disposable PostgreSQL, Kafka and Redis data. Put `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` in the Git-ignored `.env.checkout` for native development or `infra/providers/checkout/credentials.env` for Compose. Restart Checkout and keep `ENABLE_TEST_PAYMENTS` unset. The application simulator is enabled separately by `NODE_ENV=test` and `ENABLE_TEST_PAYMENTS=1`. Use only test credentials for this drill and keep provider accounts and modes on separate Checkout databases.
+
+In the Razorpay Test Mode dashboard, configure `payment.captured` and `payment.failed` on a reachable HTTPS `/webhooks/razorpay` endpoint and use the same webhook secret in Checkout. Enable automatic capture. Verify real modal success on one order and failure on a separate order. Check signed webhook deliveries, order completion, inventory settlement, and cart clearance. Close or cancel a separate order to verify the distinction between modal dismissal and inventory release. [Razorpay Standard Checkout testing](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps)
+
+Duplicate submissions and reopening a pending order reuse its stored provider order. After terminal failure, cancellation, or expiry, edit the retained cart and place a new Flash Commerce order with a new provider receipt and provider order. The previous order stays linked for reconciliation. [Razorpay order states](https://razorpay.com/docs/payments/orders)
+
 ### Payment reconciliation
 
 Checkout now persists payment intent before provider-order creation. Provider requests run outside order-lock transactions. A missed response is recovered by the stable order receipt. The reconciliation worker starts with Checkout and stores scheduling, attempts, leases and refund IDs in PostgreSQL; expired two-minute leases are reclaimable after restart. Scheduling uses the database clock. Multiple Checkout replicas claim different due payments with row locking. Retries back off to one hour on provider failures.
@@ -290,20 +255,7 @@ Customer receipts expose the refund ID. Admin order monitoring shows payment/ref
 
 The additive migration is `202612220001_payment_reconciliation`; Compose's migration job applies it before service startup. Native installations should run `npm run db:migrate` and `npm run db:generate` before starting the upgraded Checkout. Preserve the migration and its data if rolling back application code.
 
-Verification commands:
-
-```sh
-npm run test:proxy
-npm run test:https
-npm run test:recovery
-npm run test:checkout
-TEST_NGINX=1 npm run test:all
-npm run test:inventory
-npm run test:events
-npm run build
-```
-
-The HTTPS test uses a temporary test certificate and real Nginx, and verifies redirects, trusted forwarding, TLS certificate validation, HSTS and reload. Payment tests use provider API doubles; they do not demonstrate a live Razorpay refund or a publicly issued production certificate.
+Run the Checkout, proxy, HTTPS, and recovery cases in the [test matrix](#tests). The HTTPS drill uses a temporary test certificate. Payment fixtures cover reconciliation without making a live Razorpay refund.
 
 ## Kafka security and recovery
 
@@ -402,11 +354,20 @@ For **new Kafka topics**, set `KAFKA_EVENT_RETENTION_MS` and `KAFKA_EVENT_RETENT
 
 Run `npm run test:events` against the local test databases and broker to exercise checkout contention. Twelve authenticated shoppers submit three copies of a reviewed checkout each while competing for four units. The test checks response codes, order and outbox uniqueness, reservation totals, and Kafka offset catch-up. It reports submission time and time to settle on the test host. This scenario verifies correctness under a burst of requests. Sustained throughput and production capacity require a separate benchmark.
 
+## Troubleshooting
+
+| Symptom | First check |
+|---|---|
+| Gateway loads but an API returns 503 | Inspect `docker compose ps -a` and the affected API logs. Check that migrations and topic provisioning exited successfully. |
+| Sign-in fails after changing the public URL | Compare the browser origin with `PUBLIC_ORIGIN` and verify trusted ingress and HTTPS settings. |
+| New product has no available quantity | Check Product and Inventory outboxes and consumers, then set on-hand stock through the admin view. |
+| Order stays pending | Inspect Checkout and Inventory by request ID and event ID. Check Kafka lag, outbox age and the [reconciliation worker](#payment-reconciliation) before retrying or compensating manually. |
+
 ## Release verification
 
 - Before publishing the repository, review the tracked file list for local environment files, credentials, provider keys, PKI private keys, database files, and personal data. Keep examples and migrations in version control. Review the [MIT license](LICENSE) for original source code and documentation and the [media attribution](ATTRIBUTION.md) before publishing. Retain applicable notices when redistributing third-party components.
 - Validate the intended Compose overlay order and start a fresh staging deployment. Check gateway and dependency readiness, topic replication, service permissions, and the database and Redis restore drills. For an existing environment, record the database and Kafka backups used for rollback and stop the pre-lease relays before switching publishers.
-- Verify public HTTPS, certificate renewal, provider test transactions and webhook delivery, and alert routing with staging credentials. [Verification history](MIGRATION_STATUS.md) · [Known limits](README.md#known-limitations)
+- Verify public HTTPS, certificate renewal, provider test transactions and webhook delivery, and alert routing with staging credentials. [Known limits](README.md#known-limitations)
 
 ## Distribution licenses
 

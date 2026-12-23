@@ -1,5 +1,15 @@
 # Flash Commerce performance and resilience report
 
+## Executive summary
+
+The historical 200-VU burst exceeded the 1% unexpected-error budget. After the Checkout and outbox changes, all three final 200-VU repetitions recorded 0% unexpected HTTP errors and acknowledged all 600 orders. The separate paced soak also acknowledged all 600 orders. The two Kafka wire-delay cases verified recovery from expired publisher leases, including a duplicate head after its successor.
+
+## Test environment and methodology
+
+The load harness ran in disposable Compose projects on a four-vCPU Colima VM with 5.77 GiB of engine memory. Burst runs used the same 12-unit stock contention fixture per tier and simulated payments. The paced soak used a different request schedule. Dependency recovery drills and wire-delay tests used isolated infrastructure and their own fixtures. See [how latency and database timings were measured](#reproduction-and-measurement-scope).
+
+Hardware limits, concurrent host activity, fixture users and pacing affect these measurements. Dedicated-host and production performance remain unmeasured. For comparison runs and commands, see [benchmark reproduction](#reproduction-and-measurement-scope), [soak reproduction](#three-200-vu-repetitions) and the [wire-delay audit](#final-late-kafka-acknowledgement-audit).
+
 ## Reading the results
 
 - [Historical burst baseline](#historical-burst-baseline) and the subsequent investigation record the failed gates and the changes made between runs.
@@ -100,7 +110,7 @@ Checkout logged 70 Prisma `P2028` transaction errors during the tier and 45 othe
 
 All three measured cohorts held exactly 12 units from their respective 12-unit products. Each completed nine simulated payments, cancelled one order, failed one payment, expired one reservation, and sent the late successful callback for the expired reservation to review. Each finished with three units on hand. Replaying successful callbacks and resubmitting held checkouts did not add a deduction or a second order. The stock and payment results at 200 VUs are scoped to the 32 orders that persisted.
 
-The 200-VU gate remains open. The next benchmark should measure time waiting to enter the Checkout transaction separately from time executing it, then compare the exact same workload on a dedicated host. The report also leaves smooth traffic, multiple load-generator IPs, longer runs, repeated samples, TLS overhead and live payment-provider latency outside the measured baseline.
+At this baseline stage, the 200-VU gate remained open. The next benchmark measured time waiting to enter the Checkout transaction separately from time executing it. A dedicated-host comparison remains pending. The report also leaves smooth traffic, multiple load-generator IPs, longer runs, repeated samples, TLS overhead and live payment-provider latency outside the measured baseline.
 
 ## Instrumented Checkout benchmark
 
