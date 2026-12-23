@@ -1,6 +1,6 @@
 # Flash Commerce architecture
 
-[Project overview](README.md) · [Operations](OPERATIONS.md) · [Performance evidence](integration/performance/REPORT.md) · [Interview guide](INTERVIEW_GUIDE.md)
+[Project overview](README.md) · [Operations](OPERATIONS.md) · [Performance evidence](integration/performance/REPORT.md)
 
 ## Boundaries and request routing
 
@@ -26,7 +26,9 @@ flowchart LR
   Product -->|signed image upload| Cloudinary
 ```
 
-REST carries synchronous requests where the caller needs an immediate answer. Browsing, authentication, cart edits, stock queries, quoting, order history and administration use REST. The gateway assigns a request ID, and internal calls forward that ID and trace context. Product's quote endpoint takes a service credential. The browser's prices never determine an order total. Kafka carries durable business outcomes that can complete after the initiating HTTP request. [Checkout request path](backend/checkout/service.js) · [Auth middleware](backend/customer.js) · [Product routes](backend/product/router.js)
+## Service responsibilities
+
+Auth owns identity and access. Product owns the catalogue and authoritative pricing. Cart owns mutable shopper state. Inventory owns all stock mutations, so competing orders serialize against the same stock rows. Checkout owns order snapshots, workflow state and payment reconciliation. The storefront and gateway hold no business records.
 
 ## Database ownership
 
@@ -38,9 +40,25 @@ REST carries synchronous requests where the caller needs an immediate answer. Br
 | Inventory | `flash_inventory`, schema `public` | Stock, reservations, reservation lines, outbox and processed events. |
 | Checkout | `flash_checkout`, schema `checkout` | Orders, order items, payments, outbox and processed events. |
 
-The four PostgreSQL databases have separate runtime logins and Prisma migration ledgers. In Compose they share a primary PostgreSQL server. The connection permissions enforce the service boundaries, while availability and server capacity remain shared concerns. A private migration job uses owner-level access. Earlier root migrations remain available for legacy upgrades. [Database initialization](infra/postgres/init.sh) · [Service migration job](infra/migrate.mjs) · [Migration history](MIGRATION_STATUS.md#independent-database-migrations)
+The four PostgreSQL databases have separate runtime logins and Prisma migration ledgers. In Compose they share a primary PostgreSQL server. The connection permissions enforce the service boundaries, while availability and server capacity remain shared concerns. A private migration job uses owner-level access. Earlier root migrations remain available for legacy upgrades. [Database initialization](infra/postgres/init.sh) · [Service migration job](infra/migrate.mjs) · [Upgrade procedure](OPERATIONS.md#database-migration-ownership)
 
-The physical standby streams the primary cluster. On a catalogue cache miss, Product may read from the standby if the catalogue version matches inside a consistent snapshot. It falls back to primary on version mismatch or replica failure. Product and category mutations advance the cache version transactionally, making old cache keys unreachable. Quoting and order/inventory writes use authoritative stores. [Catalogue caching](backend/product/cache.js) · [Standby provisioning](infra/postgres/replica.sh)
+## Synchronous communication
+
+REST carries synchronous requests where the caller needs an immediate answer. Browsing, authentication, cart edits, stock queries, quoting, order history and administration use REST. The gateway assigns a request ID, and internal calls forward that ID and trace context. Product's quote endpoint takes a service credential. The browser's prices never determine an order total. Kafka carries durable business outcomes that can complete after the initiating HTTP request. [Checkout request path](backend/checkout/service.js) · [Auth middleware](backend/customer.js) · [Product routes](backend/product/router.js)
+
+## Kafka event communication
+
+| Producer | Event | Consumer and effect |
+|---|---|---|
+| Product | `PRODUCT_CREATED` | Inventory initializes one stock record. Replays preserve existing stock. |
+| Checkout | `RESERVATION_REQUESTED` | Inventory attempts an atomic hold keyed by order ID. |
+| Inventory | `STOCK_RESERVED`, `STOCK_REJECTED`, `RESERVATION_EXPIRED` | Checkout updates the order's reservation state. |
+| Checkout | `PAYMENT_SUCCESS`, `PAYMENT_FAILED`, `PAYMENT_CANCELLED` | Inventory commits the hold or cancels it. |
+| Inventory | `STOCK_COMMITTED`, `COMMIT_REJECTED` | Checkout records payment fulfilment or moves the order to payment review. |
+| Checkout | `ORDER_PAID` | Cart clears the purchased version when still current and records processing. |
+| Cart | `CART_PROCESSED` | Checkout marks the paid order completed. |
+
+Events have a version, stable ID, type, source, aggregate ID and payload. The aggregate ID is the Kafka key. The callback and webhook paths use the stored order and provider references and validate amount, currency and signature. The webhook verifies raw bytes before parsing. [Envelope validation](backend/events/envelope.js) · [Consumer subscriptions](backend/events/handlers.js) · [Payment implementation](backend/checkout/razorpay.js)
 
 ## Checkout saga
 
@@ -84,21 +102,11 @@ sequenceDiagram
     Shopper->>C: Retrieve order status and receipt
 ```
 
-| Producer | Event | Consumer and effect |
-|---|---|---|
-| Product | `PRODUCT_CREATED` | Inventory initializes one stock record. Replays preserve existing stock. |
-| Checkout | `RESERVATION_REQUESTED` | Inventory attempts an atomic hold keyed by order ID. |
-| Inventory | `STOCK_RESERVED`, `STOCK_REJECTED`, `RESERVATION_EXPIRED` | Checkout updates the order's reservation state. |
-| Checkout | `PAYMENT_SUCCESS`, `PAYMENT_FAILED`, `PAYMENT_CANCELLED` | Inventory commits the hold or cancels it. |
-| Inventory | `STOCK_COMMITTED`, `COMMIT_REJECTED` | Checkout records payment fulfilment or moves the order to payment review. |
-| Checkout | `ORDER_PAID` | Cart clears the purchased version when still current and records processing. |
-| Cart | `CART_PROCESSED` | Checkout marks the paid order completed. |
-
-Events have a version, stable ID, type, source, aggregate ID and payload. The aggregate ID is the Kafka key. The callback and webhook paths use the stored order and provider references and validate amount, currency and signature. The webhook verifies raw bytes before parsing. [Envelope validation](backend/events/envelope.js) · [Consumer subscriptions](backend/events/handlers.js) · [Payment implementation](backend/checkout/razorpay.js)
-
-### Inventory and compensation
+## Inventory reservation and concurrency
 
 A reservation obtains a transaction-scoped lock on the reservation ID and locks stock rows in sorted order. It checks every item against on-hand minus unexpired held units and then creates the reservation and all lines together. Failed checks leave no partial hold. Checkout order ID and reservation ID match. Retrying the same ID with different items is a conflict. Commit decrements stock once. Cancellation releases capacity, and a database deadline excludes expired holds even before the sweep records their terminal state. The expiry trigger writes the notification with the state change. [Reservation implementation](backend/inventory/service.js) · [Expiry trigger](backend/inventory/prisma/migrations/202612210002_events/migration.sql)
+
+## Payment failure and reconciliation
 
 Payment failure or cancellation releases a valid hold and leaves the cart available. A late capture or rejected commit goes to payment review. Checkout reconciliation uses durable scheduling and claims on payment rows, checks the provider result outside the database transaction, and uses a stable refund key for supported Razorpay refunds. Uncertain refunds stay pending until the provider confirms processing. Successful fulfilment preserves cart edits made after the order. [Reconciliation worker](backend/checkout/reconciliation.js) · [Cart version and receipts](backend/cart/events.js)
 
@@ -119,10 +127,24 @@ flowchart LR
 
 The relay claims up to 32 eligible aggregate heads using `FOR UPDATE SKIP LOCKED`. A lower unpublished sequence blocks its own successors, while other aggregates can advance. The claim and publication mark are separate PostgreSQL statements. Waiting for Kafka uses no relay transaction or database lock. On expiry, a replacement can claim the head with a new token. The stale publisher's mark or retry update must match its old token, so it cannot update the replacement's row.
 
-Kafka can accept the first send before a publisher dies or receives acknowledgement. Recovery republishes the original event ID. The database token fences ownership of the outbox row. Broker records can still contain a duplicate head after its successor. The wire-delay audit tested that order and verified the consumer applied each distinct event once. [Relay implementation](backend/events/relay.js) · [Late acknowledgement audit](integration/performance/REPORT.md#final-late-kafka-acknowledgement-audit)
+The outbox row is committed with the business write. This closes the gap between a successful database commit and publication to Kafka. Kafka can accept the first send before a publisher dies or receives acknowledgement. Recovery republishes the original event ID. The database token fences ownership of the outbox row. Broker records can still contain a duplicate head after its successor. The wire-delay audit tested that order and verified the consumer applied each distinct event once. [Relay implementation](backend/events/relay.js) · [Late acknowledgement audit](integration/performance/REPORT.md#final-late-kafka-acknowledgement-audit)
 
 ## Consumer idempotency and recovery
 
 Inventory and Checkout insert a receipt keyed by source and event ID in the same transaction as business updates. If that receipt exists, replay skips the side effect. Order states, reservation IDs and payment references also guard the business operation when two related messages differ in ID. Cart compares the purchased version and writes its event and paid-order receipts in one Redis Lua operation. The Cart consumer can resend its acknowledgement after duplicate delivery without clearing newer edits. [Consumer transaction](backend/events/handlers.js) · [Cart consumer](backend/cart/events.js)
 
 Kafka groups resume from committed offsets. A malformed or deterministically invalid event enters the dead-letter topic after bounded retries. The consumer advances its offset after successful handling or an acknowledged dead-letter write. Transient infrastructure failures leave the source offset pending for recovery. Replay preserves the original event ID and key. Operators should inspect intervening events before appending a replay to an order-sensitive stream. [Kafka worker](backend/events/kafka.js) · [Replay and monitoring](OPERATIONS.md#kafka-for-staging-and-production)
+
+## Caching and read replicas
+
+The physical standby streams the primary cluster. On a catalogue cache miss, Product may read from the standby if the catalogue version matches inside a consistent snapshot. It falls back to primary on version mismatch or replica failure. Product and category mutations advance the cache version transactionally, making old cache keys unreachable. Quoting and order/inventory writes use authoritative stores. [Catalogue caching](backend/product/cache.js) · [Standby provisioning](infra/postgres/replica.sh)
+
+## Security boundaries
+
+The gateway exposes customer, admin and webhook routes. Each API enforces its own authorization for protected operations. Internal routes use private connectivity and service credentials where required. Database roles limit access to the owning service. Redis ACLs separate keys by workload and Kafka ACLs restrict topics and consumer groups in secure deployments. See the [operations guide](OPERATIONS.md#configuration-and-secrets).
+
+## Trade-offs and limitations
+
+The service boundaries isolate identity, catalogue reads, mutable carts, stock locks and payment recovery. A modular monolith would simplify deployment and could commit related PostgreSQL writes in a single transaction. Here each service commits locally. An acknowledged order is durable, while its reservation, payment and cart updates settle asynchronously through the saga.
+
+Kafka lets consumers recover independently from committed offsets. Operating it adds broker storage, credentials, lag monitoring and replay procedures. Partition keys order related records in the broker log. A late duplicate may appear after a successor, so application receipts and state transitions protect business effects. The shared Compose host and PostgreSQL primary remain common failure domains. See [deployment and performance limits](README.md#known-limitations).

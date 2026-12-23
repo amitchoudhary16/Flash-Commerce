@@ -1,10 +1,28 @@
 # Flash Commerce
 
-Flash Commerce is a React storefront and a five-service commerce backend. It covers catalogue and stock administration, customer carts, checkout, payment reconciliation, and order history.
+Flash Commerce is a React storefront backed by five Node.js services. Shoppers can browse products, manage a cart, pay for an order and view receipts, while administrators manage the catalogue and stock.
 
-Checkout has to keep orders, stock, payments, and carts consistent while several shoppers compete for the same inventory and services or payment providers can fail independently. Flash Commerce keeps each service's writes local, records durable events in the same transaction as business updates, and uses retries and compensating actions to finish the order across service boundaries.
+[Architecture](ARCHITECTURE.md) · [Operations](OPERATIONS.md) · [Configuration](ENVIRONMENT_VARIABLES_GUIDE.md) · [Performance report](integration/performance/REPORT.md)
 
-[Architecture](ARCHITECTURE.md) · [Setup and operations](OPERATIONS.md) · [Performance evidence](integration/performance/REPORT.md) · [Interview guide](INTERVIEW_GUIDE.md) · [Migration history](MIGRATION_STATUS.md)
+## Screenshots
+
+Screenshot locations for future captures include the category page, checkout and the admin inventory view.
+
+## Features
+
+- **Customers** can register, search the catalogue, check availability, edit their cart and view orders and receipts.
+- **Administrators** can manage products and categories, upload images, adjust stock and inspect low-stock items, reservations and orders.
+- **Backend** services use authoritative price quotes, atomic stock holds, idempotent checkout and durable Kafka delivery. Checkout reconciles payment outcomes that arrive late or are missed.
+- **Infrastructure** includes Docker Compose, an Nginx gateway, PostgreSQL and Redis backups, and an optional monitoring stack.
+
+## Technology stack
+
+| Layer | Tools |
+|---|---|
+| Storefront | React 19 and Vite |
+| APIs and data | Node.js 26, Express 5, Prisma with the Node `pg` adapter, PostgreSQL 18 and Redis |
+| Events and providers | Apache Kafka with KafkaJS, Razorpay for payments, Cloudinary for image uploads |
+| Deployment and monitoring | Docker Compose, Nginx, OpenTelemetry, Prometheus, Grafana, Tempo and Alertmanager |
 
 ## Architecture
 
@@ -32,28 +50,32 @@ flowchart LR
   Product --> Cloudinary
 ```
 
-| Service | Responsibility | Owned data |
-|---|---|---|
-| Auth | Registration, sign-in, session refresh, identity and role checks | `flash_auth` users and refresh sessions. Redis holds rate-limit counters. |
-| Product | Catalogue, categories, live price quotes, admin editing and Cloudinary uploads | `flash_product` catalogue, cache version and Product outbox. Redis caches catalogue responses. |
-| Cart | Versioned cart edits and payment-triggered cart clearance | Redis cart keys and delivery receipts. |
-| Inventory | Availability, admin stock adjustments, atomic holds, expiry and stock commit | `flash_inventory` stock, reservations, outbox and consumer receipts. |
-| Checkout | Order snapshots, payment verification, reconciliation and receipts | `flash_checkout` orders, payments, outbox and consumer receipts. |
+Auth, Product, Inventory and Checkout own separate PostgreSQL databases and migration histories on the Compose primary. Cart owns its Redis keys. Auth and Product use separate Redis data for rate limits and catalogue caching. See [database ownership](ARCHITECTURE.md#database-ownership).
 
-The four PostgreSQL databases share a primary instance in Compose. Each has its own Prisma migration history and runtime role. A physical standby supports selected catalogue reads. Services exchange data through HTTP or Kafka, with no cross-service table joins. See the [architecture guide](ARCHITECTURE.md#database-ownership) for the database and replica boundaries.
+## Repository structure
 
-The stack uses Node.js 26, Express 5, React 19, Vite, Prisma with the Node `pg` adapter, PostgreSQL 18, Redis, Apache Kafka with KafkaJS, Docker Compose and Nginx. Observability uses OpenTelemetry, Prometheus, Grafana, Tempo and Alertmanager.
+| Path | Contents |
+| --- | --- |
+| `backend/` | Five services, shared HTTP and Kafka code, service-owned Prisma migrations |
+| `storefront/` | React customer and admin views, demo images, browser dependency notices |
+| `infra/` | Nginx, database setup, backups, Kafka administration, and monitoring |
+| `integration/` | Service and browser tests, recovery drills, and benchmark evidence |
+| `scripts/` | Native setup, fixture provisioning, and development launchers |
+
+See the [API and service overview](OPERATIONS.md#http-interfaces) for public routes and service boundaries.
 
 ## Checkout and event flow
 
-1. The browser reviews a cart over REST. Checkout verifies the session through Auth, reads Cart, and requests authoritative INR prices from Product. Checkout stores the order, its item prices, and `RESERVATION_REQUESTED` in one PostgreSQL statement. The customer and cart version form the idempotency key.
-2. Inventory handles the reservation event by locking stock rows in a consistent order and validating all requested items within one transaction. A successful hold has a database-backed 15-minute expiry. A missing or insufficient item rejects the whole reservation.
-3. After `STOCK_RESERVED`, Checkout offers Razorpay for the stored total. A verified capture emits `PAYMENT_SUCCESS`. Inventory commits an active hold and emits `STOCK_COMMITTED`. After `ORDER_PAID`, Cart compares the purchased version with the current cart, preserves later edits, and replies with `CART_PROCESSED`. Checkout then marks the order completed.
-4. Failure or cancellation releases the hold and retains the cart. Expired holds stop counting against availability. A late capture that cannot commit stock enters payment review and can be reconciled and refunded by the worker.
+1. Checkout validates the customer's cart version and fetches current prices from Product.
+2. Checkout commits the order snapshot and reservation event together. Inventory holds all the items or rejects the request.
+3. Checkout verifies the payment against the stored order. Inventory commits the hold after confirmed payment, or releases it on failure or cancellation.
+4. Cart processes the purchased version without deleting newer edits. Checkout records completion after Cart acknowledges processing.
 
-Product, Inventory, and Checkout record outgoing Kafka events with the business change. A relay claims events with a 60-second database lease, publishes outside the database transaction, and marks rows only after broker acknowledgement while it still owns the claim. An expired lease allows recovery with the original event ID. Kafka can redeliver records, so PostgreSQL consumers write receipts with their state changes and Cart records its receipts atomically in Redis. See the [event contract and recovery sequence](ARCHITECTURE.md#checkout-saga).
+See the [checkout saga](ARCHITECTURE.md#checkout-saga) for the event contracts and late-payment handling.
 
-## Run locally with Docker
+## Getting started
+
+### Docker Compose
 
 Install Docker Engine, Buildx, and Docker Compose 2.24.4 or later for the [`!override` merge tag](https://docs.docker.com/reference/compose-file/merge/#replace-value). Check with `docker compose version`. From the repository root:
 
@@ -64,7 +86,26 @@ docker compose ps -a
 
 Open [the storefront](http://localhost:8080). The first run creates service credentials, runs database migrations, and provisions Kafka topics. The gateway publishes to loopback by default. The credentials, migration and topic jobs should exit successfully. `docker compose down` stops containers while retaining named volumes.
 
-A fresh catalogue starts empty. Register an account, then follow the [local admin bootstrap](OPERATIONS.md#start-with-docker-compose) to add a category, a product and stock. Provider-backed payments and image uploads need separately supplied credentials. For native setup, use the [development runbook](OPERATIONS.md#native-development).
+A fresh catalogue starts empty. Register an account, then follow the [local admin bootstrap](OPERATIONS.md#admin-account-setup) to add a category, a product and stock.
+
+### Native development
+
+Use Node.js 26 and install PostgreSQL 18, Redis and Kafka tools as described in the runbook. From a fresh checkout run:
+
+```sh
+npm ci
+npm run db:generate
+npm run db:setup
+npm run db:migrate
+npm run inventory:setup
+npm run kafka:start
+```
+
+With Kafka running, run `npm run kafka:topics` and `npm run dev` in a second terminal. Open [the Vite storefront](http://127.0.0.1:5173).
+
+## Configuration
+
+Setup generates the internal credentials. Razorpay payment and Cloudinary upload require operator-supplied credentials. See the [environment variable guide](ENVIRONMENT_VARIABLES_GUIDE.md) and [provider setup](OPERATIONS.md#razorpay-test-mode).
 
 | Configuration | Where to find it |
 |---|---|
@@ -77,10 +118,7 @@ For an ARM64 single-host portfolio demo without a domain, follow the [free VPS d
 
 ## Security and operations
 
-- Signed access tokens, rotating refresh sessions, server-side authorization, origin and CSRF checks, and Redis-backed Auth limits. Login and registration fail closed when the shared rate limit store is unavailable.
-- Separate database roles, service-scoped Redis ACLs and Kafka topic permissions. Compose generates credentials into restricted volumes. The secure overlays add SASL over TLS for Kafka and HTTPS for the public gateway. [Secure deployment and Kafka credentials](OPERATIONS.md#secure-deployment-and-recovery)
-- Structured logs, request IDs, service readiness, pool and outbox metrics, and HTTP/Kafka trace context. The optional monitoring stack provisions dashboards and alerts. [Monitoring runbook](OPERATIONS.md#centralized-observability)
-- Verified PostgreSQL and Redis snapshots, opt-in retention, and isolated restore drills. Apply migrations and stop old publishers before enabling the lease-aware implementation against existing outboxes. [Backups and restore drills](OPERATIONS.md#backups-and-restore-drills) · [Migration and publisher upgrade](OPERATIONS.md#database-migration-ownership)
+Auth uses signed access tokens, rotating refresh sessions, CSRF and origin checks, and Redis-backed rate limits. The secure overlays add HTTPS and Kafka SASL over TLS. See the [deployment and recovery runbook](OPERATIONS.md#secure-deployment-and-recovery) for backups, credentials and monitoring.
 
 ## Tests and measured results
 
