@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Build, configuration and foundation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          cache: npm
+
+      - name: Install locked dependencies
+        run: |
+          npm ci --no-audit --no-fund
+          npm ls pg
+
+      - name: Check source syntax and patch whitespace
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git ls-files -z '*.js' '*.mjs' '*.cjs' | xargs -0 -r -n1 node --check
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git diff --check "$BASE_SHA" HEAD
+          else
+            git show --format= --check HEAD
+          fi
+
+      - name: Generate Prisma clients and validate schemas
+        env:
+          # Syntax validation only. These URLs are never used to open a connection.
+          MIGRATION_DATABASE_URL: postgresql://127.0.0.1/validate
+          INVENTORY_MIGRATION_URL: postgresql://127.0.0.1/validate
+        run: |
+          npm run db:generate
+          npm run inventory:generate
+          for config in prisma.config.js backend/{auth,product,checkout,inventory}/prisma.config.js; do
+            node_modules/.bin/prisma validate --config "$config"
+          done
+
+      - name: Run unit, foundation and proxy tests
+        run: |
+          npm test
+          npm run test:proxy
+          node --test integration/p1.check.js integration/p2.check.js
+
+      - name: Build storefront
+        run: npm run build
+
+      - name: Validate Compose configurations
+        env:
+          PUBLIC_ORIGIN: https://compose-check.invalid
+          TLS_DIRECTORY: /tmp/compose-check/tls
+          KAFKA_TLS_DIRECTORY: /tmp/compose-check/kafka
+          KAFKA_CA_FILE: /tmp/compose-check/ca.pem
+          BACKUP_DIRECTORY: /tmp/compose-check/backups
+          GRAFANA_ADMIN_PASSWORD_FILE: /tmp/compose-check/grafana
+          PERF_FIXTURE_ID: static-check
+          PERF_PAYMENT_TOKEN: config-validation-only
+        run: |
+          mkdir -p "$TLS_DIRECTORY" "$BACKUP_DIRECTORY" "$KAFKA_TLS_DIRECTORY"/{kafka,kafka-2,kafka-3}
+          touch "$KAFKA_CA_FILE" "$GRAFANA_ADMIN_PASSWORD_FILE"
+          compose() { docker compose --env-file /dev/null -f compose.yaml "$@" config --quiet; }
+          compose
+          compose -f compose.kafka-ha.yaml
+          compose -f compose.kafka-ha.yaml -f compose.kafka-tls.yaml
+          compose -f compose.production.yaml -f compose.backups.yaml
+          compose -f compose.monitoring.yaml
+          if [[ -f compose.vps-tunnel.yaml ]]; then
+            compose -f compose.vps-tunnel.yaml --profile public-tunnel
+          fi
+          compose -f compose.kafka-ha.yaml -f compose.kafka-tls.yaml -f compose.production.yaml -f compose.backups.yaml -f compose.monitoring.yaml -f compose.monitoring.kafka-ha.yaml -f compose.monitoring.backups.yaml
+          compose -f compose.kafka-ha.yaml -f compose.monitoring.yaml -f compose.monitoring.kafka-ha.yaml -f integration/performance/compose.yaml
+          compose -f integration/outbox-audit.compose.yaml
+
+      - name: Check tracked files remained unchanged
+        run: git diff --exit-code
+
+  integration:
+    name: PostgreSQL, Redis, Kafka and Chrome
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      KAFKA_BROKERS: 127.0.0.1:9092
+    services:
+      kafka:
+        image: apache/kafka:4.1.1
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: "1"
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+          KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null"
+          --health-interval 5s --health-timeout 10s --health-retries 15 --health-start-period 15s
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          cache: npm
+
+      - name: Install PostgreSQL 18 and Redis fixture binaries
+        run: |
+          sudo install -d /usr/share/keyrings
+          sudo curl --fail --silent --show-error --location -o /usr/share/keyrings/postgresql.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo 'deb [signed-by=/usr/share/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/flash-commerce-pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-18 redis-server
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+          google-chrome --version
+
+      - name: Install locked dependencies and generate Prisma clients
+        run: |
+          npm ci --no-audit --no-fund
+          npm run db:generate
+
+      - name: Create and migrate disposable databases
+        # Existing setup scripts generate private credentials and start their own clusters.
+        # Redis fixtures start isolated, health-checked processes on Unix sockets.
+        run: |
+          npm run db:setup
+          npm run inventory:setup
+          pg_isready -h 127.0.0.1 -p 55432
+          pg_isready -h 127.0.0.1 -p 55433
+
+      - name: Run database, service and storefront regression tests
+        run: |
+          npm run test:all
+          npm run test:inventory
+          npm run test:services
+
+      - name: Run real Kafka event tests
+        run: npm run test:events
+
+
+      - name: Stop fixture PostgreSQL clusters
+        if: always()
+        run: |
+          for data in .local-postgres/data .local-inventory/data; do
+            if [[ -s "$data/postmaster.pid" ]]; then
+              pg_ctl -D "$data" -m fast -w stop
+            fi
+          done
